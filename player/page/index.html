@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>DeckyPodcasts Player</title>
+  <style>
+    body { background: #111; color: #eee; font-family: sans-serif; padding: 16px; }
+    #status { white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h3>DeckyPodcasts Player</h3>
+  <div id="status">booting…</div>
+  <script>
+    // Boot state is exposed on window so the plugin backend can poll it via
+    // /status:  window.__DECKYPOD__ = { ready, error, attempts }
+    // This page is a health/config endpoint only. Podcast playback does NOT
+    // go through it (the Decky frontend's Audio element plays episodes), and
+    // sign-in happens in a separate fullscreen Apple window. Configuring
+    // MusicKit here is best-effort: if the podcasts developer token is not
+    // accepted by MusicKit, the error is recorded and the player keeps
+    // working — sign-in token capture does not depend on this page.
+    window.__DECKYPOD__ = { ready: false, error: null, attempts: 0 };
+    const statusEl = document.getElementById("status");
+    function setStatus(msg) {
+      statusEl.textContent = msg;
+      console.log("[boot] " + msg);
+    }
+
+    // Track the injected <script> so a retry doesn't stack duplicates.
+    let mkScriptEl = null;
+    function loadMusicKit() {
+      return new Promise((resolve, reject) => {
+        if (window.MusicKit) return resolve();
+        document.addEventListener("musickitloaded", () => resolve(), { once: true });
+        // Drop a previous failed script tag before adding a fresh one.
+        if (mkScriptEl && mkScriptEl.parentNode) mkScriptEl.parentNode.removeChild(mkScriptEl);
+        const s = document.createElement("script");
+        // Cache-bust so a retry after a failed load isn't served the browser's
+        // cached error/partial response.
+        s.src = "https://js-cdn.music.apple.com/musickit/v3/musickit.js?_r=" + Date.now();
+        s.async = true;
+        s.onerror = () => reject(new Error("failed to load musickit.js"));
+        mkScriptEl = s;
+        document.head.appendChild(s);
+        setTimeout(() => { if (!window.MusicKit) reject(new Error("musickit.js load timeout")); }, 30000);
+      });
+    }
+
+    async function boot() {
+      setStatus("fetching config…");
+      const cfg = await (await fetch("/config")).json();
+
+      setStatus("loading MusicKit JS…");
+      await loadMusicKit();
+
+      // Best-effort configure: the page is usable without it. A podcasts
+      // developer token may or may not be accepted by MusicKit; either way
+      // the failure is recorded, not fatal.
+      setStatus("configuring MusicKit…");
+      if (cfg.developerToken) {
+        let mk = null;
+        try { mk = MusicKit.getInstance(); } catch (_) { mk = null; }
+        if (!mk) {
+          try {
+            await MusicKit.configure({
+              developerToken: cfg.developerToken,
+              app: { name: "DeckyPodcasts", build: "1.0.0" },
+            });
+            mk = MusicKit.getInstance();
+          } catch (e) {
+            console.log("[boot] MusicKit configure failed (non-fatal): " + e);
+          }
+        }
+        if (mk && cfg.musicUserToken) {
+          try { mk.musicUserToken = cfg.musicUserToken; } catch (e) {
+            console.log("[boot] could not set musicUserToken: " + e);
+          }
+        }
+      } else {
+        console.log("[boot] no developerToken in config; skipping MusicKit configure");
+      }
+
+      window.__DECKYPOD__.ready = true;
+      setStatus("ready");
+    }
+
+    // Retry driver: an offline boot (no network yet, or resuming from sleep
+    // before Wi-Fi reconnects) fails to fetch musickit.js from Apple's CDN,
+    // which would otherwise leave the player permanently broken while still
+    // reporting "signed in". Retry with backoff, and re-attempt immediately
+    // when the OS reports the network is back.
+    let booting = false;
+    let retryTimer = null;
+    async function attemptBoot() {
+      if (booting || window.__DECKYPOD__.ready) return;
+      booting = true;
+      window.__DECKYPOD__.attempts++;
+      try {
+        await boot();
+        window.__DECKYPOD__.error = null;
+        if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+      } catch (e) {
+        window.__DECKYPOD__.error = String(e);
+        const delay = Math.min(3000 * window.__DECKYPOD__.attempts, 30000);
+        setStatus("BOOT ERROR: " + e + "\nretrying in " + Math.round(delay / 1000) + "s (attempt " + window.__DECKYPOD__.attempts + ")…");
+        if (retryTimer) clearTimeout(retryTimer);
+        retryTimer = setTimeout(attemptBoot, delay);
+      } finally {
+        booting = false;
+      }
+    }
+    // When the network comes back, don't wait out the backoff — retry now.
+    window.addEventListener("online", () => {
+      if (!window.__DECKYPOD__.ready) { if (retryTimer) clearTimeout(retryTimer); attemptBoot(); }
+    });
+    attemptBoot();
+  </script>
+</body>
+</html>
