@@ -12,6 +12,7 @@ import {
   AuthStatus,
   Episode,
   ITunesPodcastResult,
+  PanelSigninResult,
   PlayerStatus,
   PodcastShow,
   SigninStatus,
@@ -46,6 +47,15 @@ const getPlayerStatus = callable<[], PlayerStatus>("player_status");
 const startSignin = callable<[], { ok: boolean }>("start_signin");
 const getSigninStatus = callable<[], SigninStatus>("signin_status");
 const signOut = callable<[], { ok: boolean }>("sign_out");
+const cancelSignin = callable<[], { ok: boolean }>("cancel_signin");
+const panelSignin = callable<
+  [{ email: string; password: string }],
+  PanelSigninResult
+>("panel_signin");
+const panelSubmit2fa = callable<
+  [{ code: string }],
+  PanelSigninResult
+>("panel_submit_2fa");
 const getLibraryShows = callable<[], Record<string, unknown>[]>(
   "get_library_shows"
 );
@@ -396,6 +406,17 @@ function Content() {
   const [signingIn, setSigningIn] = useState(false);
   const [signInNote, setSignInNote] = useState<string | null>(null);
 
+  // In-panel sign-in (email + password, then a 2FA code when asked).
+  // The password lives only in this component's state while the form is
+  // being submitted, and is cleared the moment the call returns — it is
+  // never stored anywhere.
+  const [panelEmail, setPanelEmail] = useState("");
+  const [panelPassword, setPanelPassword] = useState("");
+  const [panelCode, setPanelCode] = useState("");
+  const [panelBusy, setPanelBusy] = useState(false);
+  const [panelError, setPanelError] = useState<string | null>(null);
+  const [panelStep, setPanelStep] = useState<"idle" | "2fa">("idle");
+
   // Resume badges: episode ampId -> seconds. Fetched lazily, capped.
   const [resumeMap, setResumeMap] = useState<Record<string, number>>({});
   const resumeFetched = useRef<Set<string>>(new Set());
@@ -685,7 +706,7 @@ function Content() {
     try {
       await startSignin();
       setSignInNote(
-        "Sign in on the player window — type your password, or scan the QR code with your iPhone."
+        "Sign in on the player window — scan the QR code with your iPhone and approve there (including 2FA), or type your password. Close it any time: Escape, the Close button, or Cancel below."
       );
       const timer = setInterval(async () => {
         try {
@@ -717,6 +738,79 @@ function Content() {
     } catch {
       setSigningIn(false);
       setSignInNote("Couldn't open the sign-in window. Try again.");
+    }
+  };
+
+  const doCancelSignin = async () => {
+    try {
+      await cancelSignin();
+    } catch {
+      // The window may already be gone; either way the panel state resets.
+    }
+    setSigningIn(false);
+    setSignInNote(null);
+  };
+
+  const doPanelSignin = async () => {
+    setPanelBusy(true);
+    setPanelError(null);
+    try {
+      const res = await panelSignin({
+        email: panelEmail,
+        password: panelPassword,
+      });
+      // Drop the password from the UI the moment the call returns.
+      setPanelPassword("");
+      if (res.step === "signedin") {
+        setPanelStep("idle");
+        setPanelCode("");
+        const a = await refreshAuth();
+        if (a?.signed_in) {
+          await loadLibrary(true);
+          toaster.toast({
+            title: "Apple Podcasts",
+            body: "Signed in — your Library is loading.",
+          });
+        }
+      } else if (res.step === "2fa") {
+        setPanelStep("2fa");
+      } else {
+        setPanelError(res.error ?? "Sign-in failed.");
+      }
+    } catch {
+      setPanelPassword("");
+      setPanelError("Couldn't reach the sign-in player.");
+    } finally {
+      setPanelBusy(false);
+    }
+  };
+
+  const doPanelSubmit2fa = async () => {
+    setPanelBusy(true);
+    setPanelError(null);
+    try {
+      const res = await panelSubmit2fa({ code: panelCode });
+      if (res.step === "signedin") {
+        setPanelStep("idle");
+        setPanelCode("");
+        const a = await refreshAuth();
+        if (a?.signed_in) {
+          await loadLibrary(true);
+          toaster.toast({
+            title: "Apple Podcasts",
+            body: "Signed in — your Library is loading.",
+          });
+        }
+      } else if (res.step === "2fa") {
+        setPanelError("That code wasn't accepted — try again.");
+      } else {
+        setPanelError(res.error ?? "Sign-in failed.");
+        setPanelStep("idle");
+      }
+    } catch {
+      setPanelError("Couldn't reach the sign-in player.");
+    } finally {
+      setPanelBusy(false);
     }
   };
 
@@ -883,22 +977,117 @@ function Content() {
                 </div>
               </PanelSectionRow>
             ) : (
-              <PanelSectionRow>
-                <div style={{ width: "100%" }}>
-                  <ButtonItem
-                    layout="below"
-                    onClick={doSignIn}
-                    disabled={signingIn}
-                  >
-                    {signingIn ? "Waiting for sign-in…" : "Sign in"}
-                  </ButtonItem>
-                  {signInNote && (
-                    <div style={{ fontSize: 13, opacity: 0.8, marginTop: 4 }}>
-                      {signInNote}
+              <>
+                <PanelSectionRow>
+                  <div style={{ width: "100%" }}>
+                    <ButtonItem
+                      layout="below"
+                      onClick={doSignIn}
+                      disabled={signingIn || panelBusy}
+                    >
+                      {signingIn
+                        ? "Waiting for sign-in…"
+                        : "Sign in with iPhone (QR)"}
+                    </ButtonItem>
+                    <div style={{ fontSize: 12, opacity: 0.7, marginTop: 4 }}>
+                      Opens the Apple sign-in window — scan the QR code with
+                      your iPhone and approve there, including 2FA. Nothing
+                      is typed on the Deck.
                     </div>
-                  )}
-                </div>
-              </PanelSectionRow>
+                    {signInNote && (
+                      <div style={{ fontSize: 13, opacity: 0.8, marginTop: 4 }}>
+                        {signInNote}
+                      </div>
+                    )}
+                    {signingIn && (
+                      <div style={{ marginTop: 8 }}>
+                        <ButtonItem layout="below" onClick={doCancelSignin}>
+                          Cancel sign-in
+                        </ButtonItem>
+                      </div>
+                    )}
+                  </div>
+                </PanelSectionRow>
+                <PanelSectionRow>
+                  <div style={{ width: "100%" }}>
+                    <div
+                      style={{ fontSize: 13, opacity: 0.8, marginBottom: 6 }}
+                    >
+                      Or sign in here with your Apple ID:
+                    </div>
+                    {panelStep === "2fa" ? (
+                      <>
+                        <TextField
+                          label="Verification code"
+                          value={panelCode}
+                          onChange={(e) => setPanelCode(e.target.value)}
+                          mustBeNumeric
+                          disabled={panelBusy}
+                        />
+                        <div style={{ marginTop: 8 }}>
+                          <ButtonItem
+                            layout="below"
+                            onClick={doPanelSubmit2fa}
+                            disabled={panelBusy || panelCode.trim().length < 4}
+                          >
+                            {panelBusy ? "Verifying…" : "Verify code"}
+                          </ButtonItem>
+                        </div>
+                        <div
+                          style={{ fontSize: 12, opacity: 0.7, marginTop: 4 }}
+                        >
+                          Enter the 6-digit code from your trusted device.
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <TextField
+                          label="Apple ID (email)"
+                          value={panelEmail}
+                          onChange={(e) => setPanelEmail(e.target.value)}
+                          mustBeEmail
+                          disabled={panelBusy}
+                        />
+                        <div style={{ marginTop: 8 }}>
+                          <TextField
+                            label="Password"
+                            value={panelPassword}
+                            onChange={(e) => setPanelPassword(e.target.value)}
+                            bIsPassword
+                            disabled={panelBusy}
+                          />
+                        </div>
+                        <div style={{ marginTop: 8 }}>
+                          <ButtonItem
+                            layout="below"
+                            onClick={doPanelSignin}
+                            disabled={
+                              panelBusy ||
+                              !panelEmail.trim() ||
+                              !panelPassword
+                            }
+                          >
+                            {panelBusy ? "Signing in…" : "Sign in"}
+                          </ButtonItem>
+                        </div>
+                        <div
+                          style={{ fontSize: 12, opacity: 0.7, marginTop: 4 }}
+                        >
+                          Your password is only used to fill Apple&apos;s
+                          sign-in form and is never stored.
+                        </div>
+                      </>
+                    )}
+                    {panelError && (
+                      <div
+                        style={{ color: "#ff6b6b", fontSize: 13, marginTop: 4 }}
+                      >
+                        {panelError}
+                      </div>
+                    )}
+                  </div>
+                </PanelSectionRow>
+              </>
             )}
           </>
         )}

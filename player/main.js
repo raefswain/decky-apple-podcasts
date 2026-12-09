@@ -9,10 +9,12 @@
 // (/health, /config, /signin, /signout, /status). CDP on 9224 is enabled
 // for debugging; the backend does not depend on it.
 //
-// Sign-in flow: /signin opens a real fullscreen podcasts.apple.com window
+// Sign-in flow: /signin opens a real windowed podcasts.apple.com window
 // (surfaced in Game Mode via the STEAM_GAME X11 atom). The user signs in
 // by hand in Apple's own page, or uses Apple's "Sign in with iPhone" QR
-// option. Credentials never touch this code. The player captures ONLY the
+// option. Credentials never touch this code in the visible flow; the
+// in-panel flow drives Apple's form over /logindrive and drops the
+// credentials immediately after use (never stored or logged).
 // resulting media-user-token, three ways (first hit wins):
 //   1. the `media-user-token` request header on AMP API calls, observed via
 //      webRequest (same technique as applepodbar's Playwright login);
@@ -23,7 +25,7 @@
 //
 // There is deliberately NO backend-driven credential fill here: no
 // /logindrive endpoint, no DOM driving of Apple's login form.
-const { app, BrowserWindow, session } = require("electron");
+const { app, BrowserWindow, ipcMain, session } = require("electron");
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
@@ -151,50 +153,149 @@ function installHeaderCapture() {
   });
 }
 
-// Interactive "Sign in to Apple Podcasts": a real fullscreen
-// podcasts.apple.com window the user logs into by hand (or via Apple's
-// "Sign in with iPhone" QR option). Once a media-user-token appears we
-// apply it + cache and close the window.
-function openSignIn() {
+// Close the sign-in window (and any authorize popup it opened). Called by
+// Escape, the injected Close button, the /cancel-signin endpoint, and the
+// plugin frontend's Cancel control.
+function closeSignIn() {
+  try { if (loginPopup && !loginPopup.isDestroyed()) loginPopup.destroy(); } catch (_) {}
+  loginPopup = null;
+  try { if (signInWindow && !signInWindow.isDestroyed()) signInWindow.destroy(); } catch (_) {}
+  signInWindow = null;
+  log("Sign-in window closed");
+}
+
+// Inject a visible Close button into the sign-in page. Gamescope draws no
+// window decorations in Game Mode, so a title-bar close button cannot be
+// relied on — this in-page button is the visible way out. Re-injected on
+// every navigation (Apple's flow moves between podcasts.apple.com and
+// idmsa.apple.com); guarded by element id so it is never added twice.
+function injectCloseButton(target) {
+  if (!target || target.isDestroyed()) return;
+  evalWithTimeout(target.webContents, `(() => {
+    try {
+      if (document.getElementById("deckypod-close-signin")) return "exists";
+      const b = document.createElement("button");
+      b.id = "deckypod-close-signin";
+      b.textContent = "✕ Close sign-in";
+      b.setAttribute("type", "button");
+      b.style.cssText = "position:fixed;top:12px;right:12px;z-index:2147483647;padding:10px 16px;font-size:15px;font-weight:600;color:#fff;background:rgba(20,20,24,0.85);border:1px solid rgba(255,255,255,0.35);border-radius:10px;cursor:pointer;";
+      b.addEventListener("click", () => {
+        try {
+          if (window.deckypod && window.deckypod.closeSignIn) { window.deckypod.closeSignIn(); return; }
+        } catch (e) {}
+        try { fetch("http://127.0.0.1:9225/cancel-signin").catch(() => {}); } catch (e) {}
+      });
+      (document.body || document.documentElement).appendChild(b);
+      return "injected";
+    } catch (e) { return "error:" + String(e); }
+  })()`).catch(() => {});
+}
+
+// Guards every sign-in window (main window and authorize popups): Escape
+// closes it, and the Close button is re-injected on every navigation.
+// before-input-event fires before the page sees the key, so Apple's page
+// cannot swallow Escape.
+function attachSignInGuards(target) {
+  try {
+    target.webContents.on("before-input-event", (_event, input) => {
+      if (input && input.type === "keyDown" && input.key === "Escape") {
+        log("Escape pressed in sign-in window; closing");
+        closeSignIn();
+      }
+    });
+  } catch (_) {}
+  const reinject = () => { injectCloseButton(target); };
+  try {
+    target.webContents.on("did-finish-load", reinject);
+    target.webContents.on("did-navigate", reinject);
+  } catch (_) {}
+}
+
+// Interactive "Sign in to Apple Podcasts": a real podcasts.apple.com window
+// the user logs into by hand (or via Apple's "Sign in with iPhone" QR
+// option). Once a media-user-token appears we apply it + cache and close
+// the window.
+//
+// Two modes:
+//   visible (default) — a WINDOWED 1280x800 window, not fullscreen. The
+//     Dec 8 fullscreen window trapped Raef: no on-screen keyboard, no
+//     close button, no way out (the Deck had to reboot). Windowed + normal
+//     always-on-top keeps Steam's overlay (keyboard, Steam button)
+//     reachable, and Escape / the injected Close button / the QAM Cancel
+//     control all exit it. QR is the primary route here: Raef scans the
+//     code with his iPhone and approves there, including 2FA — nothing is
+//     typed on the Deck.
+//   hidden — an offscreen window the plugin drives over /logindrive for the
+//     in-panel email/password + 2FA flow. No STEAM_GAME atom, no surfacing.
+function openSignIn(opts = {}) {
+  const hidden = !!opts.hidden;
   installHeaderCapture();
   if (signInWindow && !signInWindow.isDestroyed()) {
-    try { signInWindow.show(); signInWindow.focus(); } catch (_) {}
-    return;
+    if (hidden) {
+      // A hidden, plugin-driven login always starts clean: a previous
+      // attempt may have stranded the window on Apple's error/2FA page
+      // (no MusicKit), which would hang the next authorize(). Tear it
+      // down and recreate.
+      try { signInWindow.destroy(); } catch (_) {}
+      signInWindow = null; loginPopup = null;
+    } else {
+      try { signInWindow.show(); signInWindow.focus(); } catch (_) {}
+      return;
+    }
   }
   const w = new BrowserWindow({
     width: 1280, height: 800,
-    show: true, center: true,
-    alwaysOnTop: true, fullscreen: true, focusable: true,
+    show: !hidden, center: true,
+    // Windowed, NOT fullscreen (see above). alwaysOnTop stays on at the
+    // NORMAL level so the window surfaces above the game; the old
+    // "screen-saver" level put it above Steam's own UI, which is what hid
+    // the keyboard. Hidden (driven) windows get neither.
+    alwaysOnTop: !hidden, fullscreen: false, focusable: true,
     title: "Sign in to Apple Podcasts",
     // webSecurity:false lets the token poll read the MusicKit instance on
-    // Apple's page from the top frame. No login-form driving happens here.
-    webPreferences: { partition: PARTITION, webSecurity: false },
+    // Apple's page from the top frame, and lets the drive code read Apple's
+    // cross-origin login iframe (idmsa). No login-form driving happens
+    // here in the visible flow; the driven flow uses /logindrive.
+    webPreferences: {
+      partition: PARTITION,
+      webSecurity: false,
+      backgroundThrottling: false,
+      preload: path.join(__dirname, "preload.js"),
+    },
   });
   signInWindow = w;
   loginPopup = null;
   // If authorize() opens a popup (window.open) instead of an in-page flow,
-  // keep a handle to it so token capture can read it too.
+  // keep a handle to it so token capture (and the drive code) can read it too.
   try {
     w.webContents.setWindowOpenHandler(() => ({ action: "allow" }));
     w.webContents.on("did-create-window", (child) => {
       loginPopup = child;
+      attachSignInGuards(child);
       child.on("closed", () => { if (loginPopup === child) loginPopup = null; });
     });
   } catch (_) {}
-  try { w.setAlwaysOnTop(true, "screen-saver"); } catch (_) {}
-  w.on("closed", () => { if (signInWindow === w) signInWindow = null; loginPopup = null; });
-  w.once("ready-to-show", () => {
-    try { w.show(); w.focus(); w.moveTop(); } catch (_) {}
-    // gamescope only surfaces windows tagged as Steam apps; without this the
-    // sign-in window stays invisible in Gaming Mode.
-    try {
-      const xid = w.getNativeWindowHandle().readUInt32LE(0);
-      require("child_process").execFile(
-        "xprop", ["-id", "0x" + xid.toString(16), "-f", "STEAM_GAME", "32c", "-set", "STEAM_GAME", "769"],
-        () => {}
-      );
-    } catch (e) { log("STEAM_GAME atom set failed:", String(e)); }
+  attachSignInGuards(w);
+  w.on("closed", () => {
+    if (signInWindow === w) signInWindow = null;
+    // Don't leave a stray authorize popup behind when the main window goes.
+    try { if (loginPopup && !loginPopup.isDestroyed()) loginPopup.destroy(); } catch (_) {}
+    loginPopup = null;
   });
+  if (!hidden) {
+    w.once("ready-to-show", () => {
+      try { w.show(); w.focus(); w.moveTop(); } catch (_) {}
+      // gamescope only surfaces windows tagged as Steam apps; without this the
+      // sign-in window stays invisible in Gaming Mode.
+      try {
+        const xid = w.getNativeWindowHandle().readUInt32LE(0);
+        require("child_process").execFile(
+          "xprop", ["-id", "0x" + xid.toString(16), "-f", "STEAM_GAME", "32c", "-set", "STEAM_GAME", "769"],
+          () => {}
+        );
+      } catch (e) { log("STEAM_GAME atom set failed:", String(e)); }
+    });
+  }
   // Load podcasts.apple.com, retrying transient failures — a first run can
   // hit flaky network, and a single silent load failure would otherwise
   // leave sign-in broken.
@@ -265,19 +366,237 @@ function applyUserToken(mut, dev) {
   log("Sign-in captured user token");
 }
 
+// --- In-panel sign-in: drive Apple's login form in a hidden window --------
+//
+// The QAM panel collects email + password and the backend drives Apple's
+// form invisibly over POST /logindrive, mirroring the Apple Music plugin's
+// am_login flow. Credentials are used ONLY to fill the form and are never
+// logged or stored anywhere — the drive endpoint never logs its values.
+// Apple's login is a multi-step nested-iframe React app (idmsa.apple.com),
+// so every step reports a rich probe and the backend sequences on it.
+//
+// The window the login form lives in — a popup if authorize() opened one,
+// otherwise the main sign-in window (in-page iframe flow).
+function loginTarget() {
+  if (loginPopup && !loginPopup.isDestroyed()) return loginPopup;
+  if (signInWindow && !signInWindow.isDestroyed()) return signInWindow;
+  return null;
+}
+
+// Injected DOM helpers (as a string prepended to every drive action). Walks
+// into Apple's login document — which may be this page itself (popup
+// navigated to idmsa), or nested iframes (podcasts.apple.com -> idmsa).
+// webSecurity is off so cross-origin contentDocument is readable.
+const LOGIN_DRIVE_HELPERS = `
+  function _podIdmsaDoc() {
+    // The real credential/2FA form is the appleauth/auth widget, which on the
+    // OAuth full-page flow is a same-origin iframe nested inside the
+    // idmsa.apple.com/IDMSWebAuth/auth page (NOT that top page itself).
+    const isForm = (u) => /appleauth\\/auth/i.test(u || '');
+    try { if (isForm(location.href)) return document; } catch (e) {}
+    const scan = (root, depth) => {
+      if (!root || depth > 5) return null;
+      let frames = [];
+      try { frames = Array.from(root.querySelectorAll('iframe')); } catch (e) { return null; }
+      for (const f of frames) {
+        try { if (isForm(f.src) && f.contentDocument) return f.contentDocument; } catch (e) {}
+      }
+      for (const f of frames) {
+        try { if (f.contentDocument) { const r = scan(f.contentDocument, depth + 1); if (r) return r; } } catch (e) {}
+      }
+      return null;
+    };
+    return scan(document, 0);
+  }
+  function _podSet(el, val) {
+    try {
+      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+      setter.call(el, val);
+    } catch (e) { el.value = val; }
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  function _podVisible(el) { return !!(el && el.offsetParent !== null && !el.disabled); }
+  function _podClickContinue(doc) {
+    const btns = Array.from(doc.querySelectorAll('button, [role="button"], input[type="submit"]')).filter(_podVisible);
+    const txt = (x) => (x.textContent || x.value || '').trim();
+    const norm = (x) => txt(x).toLowerCase();
+    // Never take the passwordless "Sign in with iPhone"/passkey path (it hangs
+    // in this embedded browser), the resend/help links, or "Don't Trust".
+    const banned = /iphone|passkey|another device|can.?t get|resend|forgot|don.?t trust/;
+    const cands = btns.filter(x => !banned.test(norm(x)));
+    // Priority order; "Trust" (this browser) is preferred over "Not Now" so the
+    // trusted-device cookie is stored and future sign-ins skip 2FA.
+    const prefs = ['continue with password', 'trust', 'sign in', 'continue', 'verify', 'next', 'not now'];
+    for (const p of prefs) {
+      const b = cands.find(x => norm(x) === p) || cands.find(x => norm(x).includes(p));
+      if (b) { b.click(); return txt(b); }
+    }
+    return null;
+  }
+  function _podError(doc) {
+    const sel = '.form-message--error, .form-message, [role="alert"], .error, .fieldError, .signin-error';
+    for (const e of Array.from(doc.querySelectorAll(sel))) {
+      if (_podVisible(e) && (e.textContent || '').trim()) return (e.textContent || '').trim();
+    }
+    return null;
+  }
+`;
+
+// Build the JS for one drive action. Runs in the login window's top frame.
+function loginDriveScript(action, value) {
+  const V = JSON.stringify(value == null ? "" : value);
+  const body = {
+    // Kick off MusicKit's authorize() flow. userGesture is passed at call time.
+    start: `
+      try {
+        const mk = window.MusicKit && MusicKit.getInstance();
+        if (!mk) return { ok: false, ready: false, reason: 'no MusicKit yet',
+          hasWindowMK: !!window.MusicKit, url: location.href, readyState: document.readyState };
+        if (mk.isAuthorized) return { ok: true, ready: true, authorized: true };
+        if (!window.__podAuth) {
+          window.__podAuth = true;
+          window.__podMut = null; window.__podErr = null;
+          Promise.resolve(mk.authorize())
+            .then((tok) => { window.__podMut = tok || (mk.musicUserToken || ''); })
+            .catch((e) => { window.__podErr = String((e && e.message) || e); });
+        }
+        return { ok: true, ready: true, started: true };
+      } catch (e) { return { ok: false, reason: String(e) }; }
+    `,
+    email: `
+      const doc = _podIdmsaDoc();
+      if (!doc) return { ok: false, reason: 'no login doc' };
+      const el = doc.querySelector('#account_name_text_field, input[autocomplete*="username"], input[name="accountName"], input[type="email"], input[type="text"]');
+      if (!el || !_podVisible(el)) return { ok: false, reason: 'no email field' };
+      el.focus(); _podSet(el, ${V});
+      return { ok: true };
+    `,
+    password: `
+      const doc = _podIdmsaDoc();
+      if (!doc) return { ok: false, reason: 'no login doc' };
+      const el = doc.querySelector('#password_text_field, input[type="password"], input[autocomplete*="current-password"]');
+      if (!el || !_podVisible(el)) return { ok: false, reason: 'no password field' };
+      el.focus(); _podSet(el, ${V});
+      return { ok: true };
+    `,
+    code: `
+      const doc = _podIdmsaDoc();
+      if (!doc) return { ok: false, reason: 'no login doc' };
+      const digits = String(${V}).replace(/\\D/g, '').split('');
+      // Apple's web 2FA is N single-digit boxes (class form-security-code-input,
+      // type=tel, no id/maxLength). They auto-advance and auto-submit on the last
+      // digit. Fill each with the native setter + a real InputEvent so the React
+      // component registers each keystroke.
+      let cells = Array.from(doc.querySelectorAll('input.form-security-code-input'));
+      if (cells.length < digits.length) {
+        cells = Array.from(doc.querySelectorAll('input')).filter(i =>
+          _podVisible(i) && (i.type === 'tel' || i.type === 'number' ||
+            (i.type === 'text' && (i.maxLength === 1 || i.inputMode === 'numeric'))));
+      }
+      cells = cells.filter(_podVisible);
+      if (cells.length >= digits.length && cells.length >= 4) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        for (let k = 0; k < digits.length; k++) {
+          const el = cells[k];
+          el.focus();
+          setter.call(el, digits[k]);
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: digits[k] }));
+        }
+        return { ok: true, mode: 'multi', cells: cells.length };
+      }
+      // Fallback: a single combined code field.
+      const single = doc.querySelector('input[inputmode="numeric"], input[type="tel"], input.form-textbox-input');
+      if (single && _podVisible(single)) { single.focus(); _podSet(single, digits.join('')); return { ok: true, mode: 'single' }; }
+      return { ok: false, reason: 'no code field', cells: cells.length };
+    `,
+    submit: `
+      const doc = _podIdmsaDoc();
+      if (!doc) return { ok: false, reason: 'no login doc' };
+      const clicked = _podClickContinue(doc);
+      return { ok: !!clicked, clicked: clicked };
+    `,
+    // Rich diagnostic snapshot used by the backend to sequence steps and to
+    // capture the (untested) 2FA DOM live.
+    probe: `
+      const out = { ok: true, mut: window.__podMut || null, authErr: window.__podErr || null, authStarted: !!window.__podAuth, url: location.href };
+      try { const mk = window.MusicKit && MusicKit.getInstance(); out.hasMK = !!mk; out.authorized = !!(mk && mk.isAuthorized); if (mk && mk.musicUserToken) out.mut = out.mut || mk.musicUserToken; } catch (e) {}
+      const doc = _podIdmsaDoc();
+      out.hasLoginDoc = !!doc;
+      if (doc) {
+        out.idmsaUrl = doc.location ? doc.location.href : null;
+        const email = doc.querySelector('#account_name_text_field, input[autocomplete*="username"], input[type="email"]');
+        const pw = doc.querySelector('#password_text_field, input[type="password"]');
+        out.emailField = _podVisible(email);
+        out.passwordField = _podVisible(pw);
+        const codeInputs = Array.from(doc.querySelectorAll('input')).filter(i => _podVisible(i) && (i.maxLength === 1 || /char|digit|code|security/i.test(i.id + ' ' + i.className)));
+        out.codeField = codeInputs.length > 0;
+        out.codeInputCount = codeInputs.length;
+        out.error = _podError(doc);
+        out.buttons = Array.from(doc.querySelectorAll('button, [role="button"]')).filter(_podVisible).map(b => (b.textContent || '').trim()).filter(Boolean).slice(0, 8);
+        out.inputSummary = Array.from(doc.querySelectorAll('input')).filter(_podVisible).map(i => ({ id: i.id, type: i.type, name: i.name, ml: i.maxLength, ph: i.placeholder })).slice(0, 12);
+      }
+      return out;
+    `,
+  }[action];
+  if (!body) return null;
+  return `(() => {\n${LOGIN_DRIVE_HELPERS}\ntry {\n${body}\n} catch (e) { return { ok: false, reason: String((e && e.message) || e) }; }\n})()`;
+}
+
+// Execute one login-drive action against the login window and return its result.
+async function driveLogin(action, value) {
+  const t = loginTarget();
+  if (!t) return { ok: false, error: "no signin window" };
+  // Re-load the sign-in page (used if MusicKit never appeared — a stalled load).
+  if (action === "reload") {
+    try { await t.loadURL(SIGNIN_URL); return { ok: true, reloaded: true }; }
+    catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+  }
+  const script = loginDriveScript(action, value);
+  if (!script) return { ok: false, error: "unknown action: " + action };
+  // authorize() may require a user gesture; grant one for the start action.
+  const userGesture = action === "start" || action === "submit";
+  const r = await evalWithTimeout(t.webContents, script, 10000, userGesture).catch(
+    (e) => ({ ok: false, error: String((e && e.message) || e) }));
+  return r || { ok: false, error: "no result" };
+}
+
 // Serve the MusicKit page over localhost so it runs in a secure context.
 // The page only reports boot state; podcast playback does NOT go through it.
 function startPageServer() {
   const pageHtml = fs.readFileSync(path.join(__dirname, "page", "index.html"), "utf8");
   const server = http.createServer((req, res) => {
     const pathname = req.url.split("?")[0];
+    if (pathname === "/logindrive") {
+      // POST { action, value } — drive Apple's login form in the hidden
+      // sign-in window. Values are used only to fill the form and are never
+      // logged or stored.
+      let body = "";
+      req.on("data", (c) => { body += c; if (body.length > 8192) req.destroy(); });
+      req.on("end", async () => {
+        let j = {};
+        try { j = JSON.parse(body || "{}"); } catch (_) {}
+        let out;
+        try { out = await driveLogin(j.action, j.value); }
+        catch (e) { out = { ok: false, error: String((e && e.message) || e) }; }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(out || { ok: false, error: "no result" }));
+      });
+      return;
+    }
     if (req.url === "/config") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(currentConfig));
     } else if (pathname === "/signin") {
-      openSignIn();
+      const hidden = /[?&]hidden=1\b/.test(req.url);
+      openSignIn({ hidden });
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ opened: true }));
+      res.end(JSON.stringify({ opened: true, hidden }));
+    } else if (pathname === "/cancel-signin") {
+      closeSignIn();
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ closed: true }));
     } else if (req.url === "/signout") {
       (async () => {
         try {
@@ -309,6 +628,7 @@ function startPageServer() {
           musicKitError: mkError,
           bootAttempts: attempts,
           windowOpen: !!(signInWindow && !signInWindow.isDestroyed()),
+          windowFullscreen: !!(signInWindow && !signInWindow.isDestroyed() && signInWindow.isFullScreen()),
         }));
       })();
     } else if (req.url === "/health") {
@@ -330,9 +650,9 @@ function startPageServer() {
 // loadURL promise unsettled and the page server unstarted past a 60 s probe.
 // Race every eval against a short timeout so a bad renderer can only delay
 // us, never wedge the player.
-function evalWithTimeout(wc, code, ms = 3000) {
+function evalWithTimeout(wc, code, ms = 3000, userGesture = false) {
   return Promise.race([
-    wc.executeJavaScript(code).catch(() => null),
+    wc.executeJavaScript(code, userGesture).catch(() => null),
     new Promise((r) => setTimeout(() => r(null), ms)),
   ]);
 }
@@ -397,6 +717,8 @@ function installAppleHeaderRewrite(ses) {
 
 app.whenReady().then(async () => {
   log("App ready");
+  // Preload close control for the injected sign-in Close button.
+  ipcMain.on("deckypod-close-signin", () => { closeSignIn(); });
   installAppleHeaderRewrite(session.defaultSession);
   installAppleHeaderRewrite(session.fromPartition(PARTITION));
   installHeaderCapture();

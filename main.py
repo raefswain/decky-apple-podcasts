@@ -63,16 +63,16 @@ BROWSER_UA = (
 
 # --- Podcasts player (stock Electron, sign-in + token harvest only) --------
 # The player is NOT bundled in the plugin ZIP. It downloads once on first run
-# from a GitHub Release asset. Until that release is published, install_player
-# refuses with a clear error (PLAYER_SHA256 is empty on purpose: a download
+# from a GitHub Release asset. The download URL + SHA-256 pin are set to the
+# published release; install_player refuses without a pinned hash (a download
 # without a pinned hash is never accepted).
-PLAYER_VERSION = "1.0.0"
+PLAYER_VERSION = "1.0.1"
 PLAYER_DOWNLOAD_URL = (
     "https://github.com/raefswain/decky-apple-podcasts/"
-    "releases/download/v1.0.0/deckypod-player-1.0.0.tar.gz"
+    "releases/download/v1.0.0/deckypod-player-1.0.1.tar.gz"
 )
-PLAYER_SHA256 = "33a60a0f76bce817d8e828057b51177dd868066749ed9670d46032c17a239128"
-PLAYER_TARBALL_NAME = "deckypod-player-1.0.0.tar.gz"
+PLAYER_SHA256 = "8a659d6f3b2f4b00b67fc884ed2e433b8f026ab5eb7ca4cbc1ab1eee643374af"
+PLAYER_TARBALL_NAME = "deckypod-player-1.0.1.tar.gz"
 
 # --- Files (all under the plugin's own dirs) -------------------------------
 SUBS_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "subscriptions.json")
@@ -864,6 +864,23 @@ def _player_http(path, timeout=5):
         return None
 
 
+def _player_post(path, body, timeout=15):
+    """POST JSON to a player page-server endpoint (e.g. /logindrive)."""
+    try:
+        data = json.dumps(body or {}).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:9225{path}",
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        decky.logger.warning(f"[DeckyPod] player post {path} failed: {e}")
+        return None
+
+
 class PlayerManager:
     """Owns the Podcasts Electron player process and its install."""
 
@@ -1290,6 +1307,314 @@ class Plugin:
             return {"ok": True}
 
         return await asyncio.to_thread(_sync)
+
+    async def cancel_signin(self):
+        """Close the visible sign-in window (QAM Cancel control)."""
+
+        def _sync():
+            _player_http("/cancel-signin", timeout=5)
+            return {"ok": True}
+
+        return await asyncio.to_thread(_sync)
+
+    def _login_drive(self, action, value=None):
+        """Run one login-drive action on the player's sign-in window."""
+        return _player_post(
+            "/logindrive", {"action": action, "value": value}
+        ) or {"ok": False, "error": "no player response"}
+
+    @staticmethod
+    def _clean_panel_err(text):
+        """Trim Apple's error text to its first line (drops the trailing
+        'Forgot password?...' cruft)."""
+        if not text:
+            return "sign-in failed"
+        first = str(text).strip().split("\n")[0].strip()
+        return first or "sign-in failed"
+
+    @staticmethod
+    def _has_submit_button(probe):
+        labels = " ".join(probe.get("buttons") or []).lower()
+        return any(w in labels for w in ("continue", "sign in", "next"))
+
+    @staticmethod
+    def _has_trust_button(probe):
+        labels = " ".join(probe.get("buttons") or []).lower()
+        return "trust" in labels or "not now" in labels
+
+    def _wait_panel_login(self, predicate, timeout=25):
+        """Poll the drive probe until predicate(probe) or timeout."""
+        deadline = time.time() + timeout
+        probe = {}
+        while time.time() < deadline:
+            probe = self._login_drive("probe") or {}
+            try:
+                if predicate(probe):
+                    return probe, True
+            except Exception:
+                pass
+            time.sleep(0.7)
+        return probe, False
+
+    def _player_panel_signed_in(self):
+        """Ground truth for the panel flow: the player's live signed-in flag
+        or a user token in the backend store."""
+        try:
+            if self._player.player_status().get("signed_in"):
+                return True
+        except Exception:
+            pass
+        try:
+            return bool(_load_tokens().get("music_user_token"))
+        except Exception:
+            return False
+
+    def _finish_panel_login(self):
+        """Pick up a freshly captured user token into the backend store
+        (same pickup signin_status does) and report success."""
+        try:
+            tokens = _load_tokens()
+            player_tokens = self._player.read_player_tokens()
+            if player_tokens["music_user_token"] and (
+                player_tokens["music_user_token"] != tokens["music_user_token"]
+            ):
+                tokens["music_user_token"] = player_tokens["music_user_token"]
+                if player_tokens["developer_token"]:
+                    tokens["developer_token"] = player_tokens["developer_token"]
+                _save_tokens(tokens)
+        except Exception as e:
+            decky.logger.warning(f"[DeckyPod] panel finish pickup failed: {e}")
+        return {"step": "signedin"}
+
+    async def panel_signin(self, *args):
+        """Sign in from the QAM panel with email + password, like the Apple
+        Music plugin's am_login. Opens a hidden login window and drives
+        Apple's form via /logindrive, reporting the next step ('signedin',
+        '2fa', or 'error'). Brittle by nature — Apple's login is a
+        multi-step nested-iframe React app — so every step reports a rich
+        probe. Credentials are used ONLY to fill Apple's form and are never
+        stored, logged, or persisted anywhere."""
+
+        def _sync():
+            email = ""
+            password = ""
+            if args:
+                first = args[0]
+                if isinstance(first, dict):
+                    email = (first.get("email") or "").strip()
+                    password = first.get("password") or ""
+                elif len(args) >= 2:
+                    email = str(args[0] or "").strip()
+                    password = str(args[1] or "")
+            if not email or not password:
+                return {"step": "error", "error": "email and password required"}
+            try:
+                self._player.ensure_running()
+            except PlayerError as e:
+                return {"step": "error", "error": str(e)}
+            # Open (or reuse) the hidden, plugin-driven sign-in window.
+            self._player_http("/signin?hidden=1", timeout=10)
+
+            # Wait for MusicKit to load, then kick off authorize(). Give slow /
+            # flaky connections plenty of time, and reload the window once if
+            # the page seems stalled (MusicKit still absent well into the wait).
+            started = None
+            begin = time.time()
+            reloaded = False
+            while time.time() < begin + 45:
+                started = self._login_drive("start")
+                if started.get("ready"):
+                    break
+                if not reloaded and (time.time() - begin) > 18:
+                    # The initial page load may have stalled — recreate the
+                    # sign-in window fresh (re-loads podcasts.apple.com).
+                    self._player_http("/signin?hidden=1", timeout=10)
+                    reloaded = True
+                time.sleep(0.7)
+            if not (started and started.get("ready")):
+                return {
+                    "step": "error",
+                    "error": "Couldn't reach Apple's sign-in. Check the Deck's internet connection and try again.",
+                    "detail": started,
+                }
+            if started.get("authorized"):
+                return self._finish_panel_login()
+
+            # Email step — the appleauth widget's account-name field.
+            probe, ok = self._wait_panel_login(
+                lambda p: p.get("emailField"), timeout=25
+            )
+            if probe.get("mut"):
+                return self._finish_panel_login()
+            if not ok:
+                return {
+                    "step": "error",
+                    "error": "email field never appeared",
+                    "probe": probe,
+                }
+            fill = self._login_drive("email", email)
+            if not fill.get("ok"):
+                return {
+                    "step": "error",
+                    "error": "could not fill email",
+                    "detail": fill,
+                    "probe": probe,
+                }
+
+            # Apple's current web form shows email + password together, so fill
+            # the password without submitting first when it's already present.
+            # Only if it's a two-step layout do we Continue and wait for it.
+            probe = self._login_drive("probe")
+            if not probe.get("passwordField"):
+                self._login_drive("submit")
+                probe, ok = self._wait_panel_login(
+                    lambda p: p.get("passwordField") or p.get("error"), timeout=25
+                )
+                if probe.get("mut"):
+                    return self._finish_panel_login()
+                if probe.get("error"):
+                    return {
+                        "step": "error",
+                        "error": probe.get("error"),
+                        "probe": probe,
+                    }
+                if not ok or not probe.get("passwordField"):
+                    return {
+                        "step": "error",
+                        "error": "password field never appeared",
+                        "probe": probe,
+                    }
+            fill = self._login_drive("password", password)
+            if not fill.get("ok"):
+                return {
+                    "step": "error",
+                    "error": "could not fill password",
+                    "detail": fill,
+                    "probe": probe,
+                }
+
+            # Apple's widget advances through several buttons within one page
+            # (e.g. Continue -> "Continue with Password" chooser -> Sign In),
+            # and the password field can reappear empty on the chooser. Refill
+            # it whenever present, then click, settle, and repeat until
+            # resolved.
+            for _ in range(4):
+                probe = self._login_drive("probe")
+                if probe.get("passwordField"):
+                    self._login_drive("password", password)
+                self._login_drive("submit")
+                time.sleep(2.5)
+                if self._player_panel_signed_in():
+                    return self._finish_panel_login()
+                probe = self._login_drive("probe")
+                if probe.get("mut") or probe.get("authorized"):
+                    return self._finish_panel_login()
+                if probe.get("codeField"):
+                    return {
+                        "step": "2fa",
+                        "codeInputCount": probe.get("codeInputCount"),
+                        "probe": probe,
+                    }
+                if probe.get("error"):
+                    return {
+                        "step": "error",
+                        "error": self._clean_panel_err(probe.get("error")),
+                        "probe": probe,
+                    }
+                if not (
+                    self._has_submit_button(probe)
+                    or self._has_trust_button(probe)
+                ):
+                    break  # form is submitting / navigating — poll for resolution
+
+            # Final resolution wait (redirect back + token capture can take time).
+            probe, ok = self._wait_panel_login(
+                lambda p: p.get("mut")
+                or p.get("codeField")
+                or p.get("authorized")
+                or p.get("error"),
+                timeout=30,
+            )
+            if (
+                probe.get("mut")
+                or probe.get("authorized")
+                or self._player_panel_signed_in()
+            ):
+                return self._finish_panel_login()
+            if probe.get("codeField"):
+                return {
+                    "step": "2fa",
+                    "codeInputCount": probe.get("codeInputCount"),
+                    "probe": probe,
+                }
+            if probe.get("error"):
+                return {
+                    "step": "error",
+                    "error": self._clean_panel_err(probe.get("error")),
+                    "probe": probe,
+                }
+            return {"step": "error", "error": "login did not resolve", "probe": probe}
+
+        try:
+            return await asyncio.to_thread(_sync)
+        except Exception as e:
+            return {"step": "error", "error": str(e)}
+
+    async def panel_submit_2fa(self, *args):
+        """Submit the 6-digit two-factor code and finish sign-in."""
+
+        def _sync():
+            code = ""
+            if args:
+                first = args[0]
+                if isinstance(first, dict):
+                    code = str(first.get("code") or "")
+                else:
+                    code = str(first or "")
+            code = "".join(ch for ch in code if ch.isdigit())
+            if len(code) < 4:
+                return {"step": "error", "error": "enter the verification code"}
+            fill = self._login_drive("code", code)
+            if not fill.get("ok"):
+                return {
+                    "step": "error",
+                    "error": "could not enter code",
+                    "detail": fill,
+                }
+            # The 6-box code auto-submits on the last digit; do NOT click a
+            # button right away (that resubmits a consumed code). Apple then
+            # shows a "Trust this browser?" interstitial that must be clicked
+            # through before authorize() completes and the player captures
+            # the token.
+            deadline = time.time() + 45
+            last = {}
+            while time.time() < deadline:
+                # Ground truth: the player's capture loop grabs the token (from
+                # MusicKit or the authorize-callback URL) and may close the
+                # window.
+                if self._player_panel_signed_in():
+                    return self._finish_panel_login()
+                last = self._login_drive("probe") or {}
+                if last.get("mut") or last.get("authorized"):
+                    return self._finish_panel_login()
+                # A genuine "incorrect code" only counts while the code field
+                # is up.
+                if last.get("error") and last.get("codeField"):
+                    return {
+                        "step": "error",
+                        "error": self._clean_panel_err(last.get("error")),
+                    }
+                # Click through the Trust / continue interstitial when it
+                # appears.
+                if self._has_submit_button(last) or self._has_trust_button(last):
+                    self._login_drive("submit")
+                time.sleep(1.3)
+            return {"step": "error", "error": "code not accepted", "probe": last}
+
+        try:
+            return await asyncio.to_thread(_sync)
+        except Exception as e:
+            return {"step": "error", "error": str(e)}
 
     async def signin_status(self):
         """Poll after start_signin. Picks up a freshly captured user token

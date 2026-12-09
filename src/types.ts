@@ -78,6 +78,12 @@ export interface SigninStatus {
   window_open: boolean;
 }
 
+export interface PanelSigninResult {
+  step: "signedin" | "2fa" | "error";
+  error?: string;
+  codeInputCount?: number;
+}
+
 export function toShow(r: ITunesPodcastResult): PodcastShow {
   return {
     collectionId: r.collectionId,
