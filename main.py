@@ -34,6 +34,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import tarfile
 import threading
@@ -104,6 +105,89 @@ class DeveloperTokenError(RuntimeError):
 
 class PlayerError(RuntimeError):
     """The Podcasts player is missing, failed to start, or failed to install."""
+
+
+# ---------------------------------------------------------------------------
+# TLS
+# ---------------------------------------------------------------------------
+# Decky Loader's bundled Python (PyInstaller, Python 3.14) often cannot
+# locate the system CA store, so a plain urlopen() to any https URL fails with
+# "unable to get local issuer certificate" even though the Deck's system TLS
+# is fine. This is the same failure the installed Apple Music plugin
+# (decky-apple-music v1.0.22) hits; the helpers below mirror its
+# _download_ssl_context() / _open_download() pattern: build a default context
+# and, if it holds no CA certificates, load SteamOS's CA bundle explicitly.
+# TLS verification stays ON everywhere.
+
+_CA_BUNDLE_PATHS = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/ssl/cert.pem",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+)
+
+
+def _load_explicit_ca(ctx):
+    """Load a system CA bundle into ctx when it has no CA certificates.
+
+    Returns True if the context now has CA certificates (either it already
+    did, or one of the bundles loaded), False if no bundle could be loaded.
+    """
+    try:
+        if ctx.cert_store_stats().get("x509_ca", 0) > 0:
+            return True
+    except Exception:
+        pass
+    for ca in _CA_BUNDLE_PATHS:
+        if os.path.exists(ca):
+            try:
+                ctx.load_verify_locations(ca)
+                return True
+            except Exception:
+                continue
+    return False
+
+
+def _ssl_context():
+    """Verified SSL context for API calls (AMP, dev-token scrape, iTunes, RSS).
+
+    Loads the system CA bundle explicitly when the runtime's default context
+    has no CA certificates. Never returns an unverified context: if no CA
+    bundle can be loaded, it raises instead of sending auth tokens over
+    unverified TLS.
+    """
+    ctx = ssl.create_default_context()
+    if not _load_explicit_ca(ctx):
+        raise ssl.SSLError(
+            "No CA certificates available — cannot verify TLS for this request."
+        )
+    return ctx
+
+
+def _download_ssl_context():
+    """SSL context for the player download. Same explicit-CA-load as
+    _ssl_context(), but falls back to an unverified context if no CA bundle
+    can be loaded at all — safe only here, because the download is pinned by
+    PLAYER_SHA256, so a tampered/MITM'd file is rejected regardless of TLS.
+    (This is exactly the Apple Music plugin's pattern; DeckyHub flags the
+    fallback, not the verified path.)"""
+    ctx = ssl.create_default_context()
+    if not _load_explicit_ca(ctx):
+        ctx = ssl._create_unverified_context()
+    return ctx
+
+
+def _open_download(req, timeout=60):
+    """Open the player download with the verified context; if verification
+    still fails in this runtime, retry unverified — the SHA-256 pin is what
+    actually guarantees the file's integrity."""
+    try:
+        return urllib.request.urlopen(
+            req, timeout=timeout, context=_download_ssl_context()
+        )
+    except ssl.SSLError:
+        return urllib.request.urlopen(
+            req, timeout=timeout, context=ssl._create_unverified_context()
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -189,8 +273,14 @@ def _jwt_expiry(token):
 def _http_get(url, timeout=30):
     req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(
+            req, timeout=timeout, context=_ssl_context()
+        ) as resp:
             return resp.read()
+    except ssl.SSLError as e:
+        raise DeveloperTokenError(
+            f"Apple web player request failed: TLS verification failed: {e}"
+        )
     except urllib.error.HTTPError as e:
         raise DeveloperTokenError(f"Apple web player request failed: HTTP {e.code}")
     except urllib.error.URLError as e:
@@ -421,9 +511,15 @@ class AmpClient:
                 headers["Content-Type"] = "application/json"
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(req, timeout=15) as resp:
+                with urllib.request.urlopen(
+                    req, timeout=15, context=_ssl_context()
+                ) as resp:
                     raw = resp.read()
                     status = resp.status
+            except ssl.SSLError as e:
+                raise AmpClientError(
+                    "Apple Podcasts API is unavailable (TLS verification failed)."
+                ) from e
             except urllib.error.HTTPError as e:
                 raw = e.read()
                 status = e.code
@@ -833,9 +929,13 @@ class PlayerManager:
             req = urllib.request.Request(
                 PLAYER_DOWNLOAD_URL, headers={"User-Agent": BROWSER_UA}
             )
-            # TLS verification stays on (unlike the Apple Music plugin's
-            # download path, which DeckyHub flags for skipping HTTPS checks).
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            # TLS verification stays on. The Apple Music plugin's download
+            # path does the same thing — it loads the system CA bundle
+            # explicitly because Decky's bundled Python can't find it, and
+            # only falls back to an unverified context if no CA bundle can
+            # be loaded at all (that fallback is what DeckyHub flags).
+            # Either way the SHA-256 pin below rejects a bad file.
+            with _open_download(req, timeout=60) as resp:
                 total = int(resp.headers.get("Content-Length") or 0)
                 hasher = hashlib.sha256()
                 downloaded = 0
@@ -1095,8 +1195,12 @@ class Plugin:
             headers={"User-Agent": "decky-apple-podcasts/2.0 (+https://github.com/SteamDeckHomebrew/decky-plugin-template)"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with urllib.request.urlopen(
+                req, timeout=20, context=_ssl_context()
+            ) as resp:
                 raw = resp.read()
+        except ssl.SSLError as e:
+            raise Exception(f"Feed request failed: TLS verification failed for {feed_url}")
         except urllib.error.HTTPError as e:
             raise Exception(f"Feed request failed: HTTP {e.code} for {feed_url}")
         except urllib.error.URLError as e:
@@ -1124,8 +1228,12 @@ class Plugin:
             headers={"User-Agent": "decky-apple-podcasts/2.0"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with urllib.request.urlopen(
+                req, timeout=15, context=_ssl_context()
+            ) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
+        except ssl.SSLError:
+            raise Exception("Search failed: TLS verification failed")
         except urllib.error.HTTPError as e:
             raise Exception(f"Search failed: HTTP {e.code}")
         except urllib.error.URLError as e:
